@@ -20,6 +20,8 @@ module.exports = async (req, res) => {
   if (!Number.isSafeInteger(uid) || uid < 1) return L.send(res, 400, { ok: false, e: 'uid' });
   const vw = Math.round(L.num(b.vw || 1280, 320, 3840));
   const vh = Math.round(L.num(b.vh || 720, 240, 2160));
+  const pkOk = typeof b.pk === 'string' && /^[A-Za-z0-9]{16,40}$/.test(b.pk);
+  const pk = pkOk ? L.hmac('pk|' + uid + '|' + b.pk).slice(0, 24) : undefined;
   const ua = String(req.headers['user-agent'] || '').slice(0, 300);
   const sid = L.hmac('sid|' + ip + '|' + ua + '|' + uid).slice(0, 28);
   const ipk = L.hmac('ip|' + ip).slice(0, 16);
@@ -54,7 +56,7 @@ module.exports = async (req, res) => {
     writes['lbip/' + ipk + '/' + sid] = now;
     if (!meta) writes['lb/' + sid + '/meta'] = { c: now, vw, vh, st: 'starting' };
     await L.fb('PATCH', '', writes, 'print=silent');
-    await L.fb('POST', 'lbq', { sid, t: now, c: 'open', vw, vh }, 'print=silent');
+    await L.fb('POST', 'lbq', { sid, t: now, c: 'open', vw, vh, p: pk }, 'print=silent');
 
     const token = L.sign({ sid, uid, exp: Math.floor(now / 1000) + L.TOKEN_TTL });
     return L.send(res, 200, {

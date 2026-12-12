@@ -159,6 +159,8 @@ function cleanEvent(e) {
   switch (e.t) {
     case 'hb':
       return { t: 'hb' };
+    case 'hc':
+      return { t: 'hc' };
     case 'm': {
       const a = ['down', 'up', 'move', 'click', 'dbl', 'right'].indexOf(e.a) >= 0 ? e.a : null;
       const x = num(e.x, 0, 1);

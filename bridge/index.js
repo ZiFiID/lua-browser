@@ -3,6 +3,7 @@ const fs = require('fs');
 const path = require('path');
 const puppeteer = require('puppeteer-core');
 const audio = require('./audio');
+const crypto = require('crypto');
 
 const dir = process.pkg ? path.dirname(process.execPath) : __dirname;
 let file = {};
@@ -67,7 +68,29 @@ async function api(qs, opts) {
   return r.json();
 }
 
+let PKEY2 = null;
+function pkey() {
+  if (!PKEY2) PKEY2 = crypto.createHash('sha256').update('lbprof|' + cfg.key).digest();
+  return PKEY2;
+}
+function enc(o) {
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', pkey(), iv);
+  const b = Buffer.concat([c.update(JSON.stringify(o), 'utf8'), c.final()]);
+  return Buffer.concat([iv, c.getAuthTag(), b]).toString('base64');
+}
+function dec(s) {
+  const b = Buffer.from(s, 'base64');
+  const d = crypto.createDecipheriv('aes-256-gcm', pkey(), b.subarray(0, 12));
+  d.setAuthTag(b.subarray(12, 28));
+  return JSON.parse(Buffer.concat([d.update(b.subarray(28)), d.final()]).toString('utf8'));
+}
 let DB = '';
+async function fbGet(p) {
+  const r = await fetch(DB + '/' + p + '.json', { signal: AbortSignal.timeout(8000) });
+  return r.ok ? r.json() : null;
+}
+const CKF = ['name', 'value', 'domain', 'path', 'secure', 'httpOnly', 'sameSite'];
 let HOME = 'https://www.google.com/';
 async function fbPut(p, body) {
   const r = await fetch(DB + '/' + p + '.json?print=silent', {
@@ -155,6 +178,11 @@ class Sess {
     this.metaAt = 0;
     this.dead = false;
     this.ctx = null;
+    this.pk = null;
+    this.hist = [];
+    this.hdirty = false;
+    this.hat = 0;
+    this.pat = Date.now();
   }
   enqueue(fn) {
     this.q = this.q.then(fn).catch((e) => log('q', e && e.message));
@@ -171,7 +199,73 @@ class Sess {
       await bs.send('Browser.setDownloadBehavior', { behavior: 'deny', browserContextId: this.ctx ? this.ctx.id : undefined });
       await bs.detach();
     } catch (e) {}
-    await this.newTab(HOME);
+    let urls = [];
+    try {
+      urls = await this.restore();
+    } catch (e) {
+      log('restore:', e.message);
+    }
+    if (!urls.length) urls = [HOME];
+    for (const u of urls.slice(0, cfg.maxTabs)) await this.newTab(u);
+  }
+  async cdpCookies(method, params) {
+    const b = await getBrowser();
+    const bs = await b.target().createCDPSession();
+    try {
+      return await bs.send(method, Object.assign({ browserContextId: this.ctx.id }, params || {}));
+    } finally {
+      bs.detach().catch(() => {});
+    }
+  }
+  async restore() {
+    if (!this.pk || !this.ctx) return [];
+    const r = await fbGet('lbu/' + this.pk);
+    if (!r || !r.d) return [];
+    const o = dec(r.d);
+    this.hist = Array.isArray(o.h) ? o.h.slice(-80) : [];
+    this.hdirty = true;
+    if (Array.isArray(o.c) && o.c.length) {
+      const cookies = o.c.map((c) => {
+        const x = {};
+        for (const k of CKF) if (c[k] !== undefined) x[k] = c[k];
+        if (c.expires > 0) x.expires = c.expires;
+        return x;
+      });
+      await this.cdpCookies('Storage.setCookies', { cookies }).catch((e) => log('cookies:', e.message));
+    }
+    log('profile restored', this.sid.slice(0, 6), 'cookies', (o.c || []).length, 'hist', this.hist.length, 'tabs', (o.t || []).length);
+    return (o.t || []).filter((u) => /^https?:/.test(u) && okUrl(u));
+  }
+  async save() {
+    if (!this.pk || !this.ctx) return;
+    const r = await this.cdpCookies('Storage.getCookies').catch(() => null);
+    if (!r) return;
+    const act = this.tabs.get(this.act);
+    const tabs = [...this.tabs.values()].filter((t) => t !== act).concat(act ? [act] : []).map((t) => t.url).filter((u) => /^https?:/.test(u));
+    await fbPut('lbu/' + this.pk, { ts: Date.now(), d: enc({ c: r.cookies || [], h: this.hist.slice(-80), t: tabs }) }).catch(() => {});
+  }
+  addHist(u) {
+    if (!/^https?:/.test(u)) return;
+    const l = this.hist[this.hist.length - 1];
+    if (l && l.u === u) return;
+    this.hist.push({ u: u.slice(0, 300), t: '', ts: Date.now() });
+    if (this.hist.length > 100) this.hist.shift();
+    this.hdirty = true;
+  }
+  setHistTitle(u, t) {
+    for (let i = this.hist.length - 1; i >= 0 && i > this.hist.length - 4; i--) {
+      if (this.hist[i].u === u) {
+        this.hist[i].t = String(t).slice(0, 80);
+        this.hdirty = true;
+        break;
+      }
+    }
+  }
+  async flushHist() {
+    if (!this.hdirty || Date.now() - this.hat < 1500) return;
+    this.hdirty = false;
+    this.hat = Date.now();
+    await fbPut('lb/' + this.sid + '/hist', this.hist.slice(-60)).catch(() => {});
   }
   async guard(tab) {
     try {
@@ -200,12 +294,14 @@ class Sess {
     page.on('framenavigated', (f) => {
       if (f === page.mainFrame()) {
         tab.url = f.url();
+        this.addHist(tab.url);
         this.metaDirty = true;
       }
     });
     page.on('domcontentloaded', async () => {
       try {
         tab.title = await page.title();
+        this.setHistTitle(tab.url, tab.title);
         this.metaDirty = true;
       } catch (e) {}
     });
@@ -357,6 +453,10 @@ class Sess {
     switch (e.t) {
       case 'hb':
         return;
+      case 'hc':
+        this.hist = [];
+        this.hdirty = true;
+        return;
       case 'm': {
         if (!t) return;
         const x = Math.round(e.x * (this.vw - 1));
@@ -440,6 +540,7 @@ class Sess {
   }
   async close() {
     if (this.dead) return;
+    await this.save().catch(() => {});
     this.dead = true;
     sessions.delete(this.sid);
     for (const t of this.tabs.values()) await t.page.close().catch(() => {});
@@ -461,6 +562,7 @@ function dispatch(c) {
     const vw = Math.min(3840, Math.max(320, +c.vw || 1280));
     const vh = Math.min(2160, Math.max(240, +c.vh || 720));
     s = new Sess(c.sid, vw, vh);
+    s.pk = /^[A-Za-z0-9_-]{16,40}$/.test(c.p || '') ? c.p : null;
     sessions.set(c.sid, s);
     log('open', c.sid.slice(0, 6), vw + 'x' + vh);
     s.enqueue(async () => {
@@ -498,6 +600,11 @@ setInterval(() => {
     else {
       if (idle > cfg.idleStop) s.enqueue(() => s.pause());
       s.enqueue(() => s.flushMeta(false));
+      s.enqueue(() => s.flushHist());
+      if (s.pk && now - s.pat > 60000 && idle < cfg.idleStop) {
+        s.pat = now;
+        s.enqueue(() => s.save());
+      }
     }
   }
 }, 1000).unref();

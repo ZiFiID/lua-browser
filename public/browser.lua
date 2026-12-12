@@ -123,6 +123,24 @@ local function b64dec(s)
 end
 
 local function ensureDirs()
+local PK
+do
+	local p = DIR .. "/.pk"
+	local ok, ex = pcall(isfile, p)
+	if ok and ex then
+		local ok2, c = pcall(readfile, p)
+		if ok2 and type(c) == "string" then
+			c = c:gsub("%s", "")
+			if #c >= 16 and #c <= 40 and not c:find("[^%w]") then
+				PK = c
+			end
+		end
+	end
+	if not PK then
+		PK = HttpService:GenerateGUID(false):gsub("%-", "")
+		pcall(writefile, p, PK)
+	end
+end
 	for _, p in ipairs({ DIR, HID }) do
 		local ok, ex = pcall(isfolder, p)
 		if not (ok and ex) then
@@ -151,33 +169,129 @@ if okOld then
 end
 gui = mk("ScreenGui", { Name = "LuaBrowser", IgnoreGuiInset = true, ResetOnSpawn = false, DisplayOrder = 2147483000, ZIndexBehavior = Enum.ZIndexBehavior.Sibling }, parentGui)
 local root = mk("Frame", { Size = UDim2.fromScale(1, 1), BackgroundColor3 = BG, BorderSizePixel = 0, Active = true }, gui)
-local bar = mk("Frame", { Size = UDim2.new(1, 0, 0, 34), BackgroundColor3 = BAR, BorderSizePixel = 0 }, root)
-local tabsBar = mk("Frame", { Position = UDim2.fromOffset(0, 34), Size = UDim2.new(1, 0, 0, 24), BackgroundColor3 = BG, BorderSizePixel = 0 }, root)
-mk("UIListLayout", { FillDirection = Enum.FillDirection.Horizontal, Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, tabsBar)
-mk("UIPadding", { PaddingLeft = UDim.new(0, 4), PaddingTop = UDim.new(0, 2) }, tabsBar)
+local ACC, PILL, ICO, PANEL = Color3.fromRGB(138, 180, 248), Color3.fromRGB(60, 64, 67), Color3.fromRGB(232, 234, 237), Color3.fromRGB(41, 42, 45)
+local BAR_H = 54
+local HOME_URL = "https://www.google.com/"
+local ICONV = "v1"
+local iconLabels, iconAsset = {}, {}
+local curUrl = ""
 
-local function button(text, x, w, rightAligned)
-	return mk("TextButton", {
-		Text = text, TextColor3 = TXT, TextSize = 14, Font = Enum.Font.GothamBold, BackgroundColor3 = BTN, BorderSizePixel = 0, AutoButtonColor = true,
-		Size = UDim2.fromOffset(w, 26),
-		Position = rightAligned and UDim2.new(1, -x - w, 0, 4) or UDim2.fromOffset(x, 4),
-	}, bar)
+local function hostOf(u)
+	local h = tostring(u or ""):match("^%a+://([^/?#]+)") or tostring(u or "")
+	return (h:gsub("^www%.", ""))
 end
-local bBack, bFwd, bReload = button("<", 4, 30), button(">", 36, 30), button("R", 68, 30)
-local bClose, bKb, bNew = button("X", 4, 30, true), button("Kb", 36, 30, true), button("+", 68, 30, true)
-local urlBox = mk("TextBox", {
-	Text = "", PlaceholderText = "Search or enter address", ClearTextOnFocus = false, TextColor3 = TXT, PlaceholderColor3 = Color3.fromRGB(120, 124, 136),
-	TextSize = 14, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, BackgroundColor3 = BG, BorderSizePixel = 0,
-	Position = UDim2.fromOffset(104, 4), Size = UDim2.new(1, -104 - 106, 0, 26), TextTruncate = Enum.TextTruncate.AtEnd,
-}, bar)
-mk("UIPadding", { PaddingLeft = UDim.new(0, 8) }, urlBox)
 
-local view = mk("ImageLabel", { Position = UDim2.fromOffset(0, 58), Size = UDim2.new(1, 0, 1, -58), BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0, ScaleType = Enum.ScaleType.Stretch, Active = true, Image = "" }, root)
+local bar = mk("Frame", { Size = UDim2.new(1, 0, 0, BAR_H), BackgroundColor3 = BAR, BorderSizePixel = 0, ZIndex = 20 }, root)
+mk("Frame", { Position = UDim2.new(0, 0, 1, -1), Size = UDim2.new(1, 0, 0, 1), BackgroundColor3 = PILL, BorderSizePixel = 0, ZIndex = 21 }, bar)
+
+local function applyIcon(name)
+	for _, l in ipairs(iconLabels[name] or {}) do
+		if iconAsset[name] then
+			l.Image = iconAsset[name]
+			if l.Parent:IsA("TextButton") then
+				l.Parent.Text = ""
+			end
+		end
+	end
+end
+local function icon(name, parent, size, z)
+	local l = mk("ImageLabel", { BackgroundTransparency = 1, AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.fromScale(0.5, 0.5), Size = UDim2.fromOffset(size, size), ImageColor3 = ICO, ZIndex = z or 23 }, parent)
+	iconLabels[name] = iconLabels[name] or {}
+	table.insert(iconLabels[name], l)
+	if iconAsset[name] then
+		l.Image = iconAsset[name]
+		if parent:IsA("TextButton") then
+			parent.Text = ""
+		end
+	end
+	return l
+end
+local function press(b)
+	b.InputBegan:Connect(function(i)
+		if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+			b.BackgroundTransparency = 0.82
+		end
+	end)
+	b.InputEnded:Connect(function()
+		b.BackgroundTransparency = 1
+	end)
+end
+local function circBtn(name, glyph, rightX, leftX, w)
+	local b = mk("TextButton", {
+		Text = glyph, TextColor3 = ICO, TextSize = 18, Font = Enum.Font.GothamBold, AutoButtonColor = false, BackgroundColor3 = ICO, BackgroundTransparency = 1, BorderSizePixel = 0,
+		Size = UDim2.fromOffset(w, w), ZIndex = 22,
+		Position = rightX and UDim2.new(1, -rightX - w, 0, (BAR_H - w) / 2) or UDim2.fromOffset(leftX, (BAR_H - w) / 2),
+	}, bar)
+	mk("UICorner", { CornerRadius = UDim.new(1, 0) }, b)
+	icon(name, b, math.floor(w * 0.55))
+	press(b)
+	return b
+end
+
+local bHome = circBtn("home", "H", nil, 6, 40)
+local pill = mk("Frame", { Position = UDim2.fromOffset(52, 7), Size = UDim2.new(1, -52 - 140, 0, 40), BackgroundColor3 = PILL, BorderSizePixel = 0, ZIndex = 22 }, bar)
+mk("UICorner", { CornerRadius = UDim.new(1, 0) }, pill)
+local tuneHolder = mk("Frame", { Position = UDim2.fromOffset(6, 6), Size = UDim2.fromOffset(28, 28), BackgroundTransparency = 1, ZIndex = 23 }, pill)
+local tuneL = icon("tune", tuneHolder, 18)
+local urlBox = mk("TextBox", {
+	Text = "", PlaceholderText = "Search or type URL", ClearTextOnFocus = false, TextColor3 = ICO, PlaceholderColor3 = Color3.fromRGB(154, 160, 166),
+	TextSize = 15, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, BorderSizePixel = 0,
+	Position = UDim2.fromOffset(40, 0), Size = UDim2.new(1, -52, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 23,
+}, pill)
+local function showUrl()
+	if not urlBox:IsFocused() then
+		urlBox.Text = hostOf(curUrl)
+	end
+end
+local bNew = circBtn("plus", "+", 94, nil, 40)
+local bTabs = circBtn("tabs", "", 50, nil, 40)
+local tabCount = mk("TextLabel", { BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Text = "1", TextColor3 = ICO, TextSize = 12, Font = Enum.Font.GothamBold, ZIndex = 24 }, bTabs)
+local bMenu = circBtn("dots", ":", 6, nil, 40)
+
+local view = mk("ImageLabel", { Position = UDim2.fromOffset(0, BAR_H), Size = UDim2.new(1, 0, 1, -BAR_H), BackgroundColor3 = Color3.new(0, 0, 0), BorderSizePixel = 0, ScaleType = Enum.ScaleType.Stretch, Active = true, Image = "" }, root)
 local status = mk("TextLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, TextColor3 = TXT, TextSize = 18, Font = Enum.Font.Gotham, Text = "Connecting...", ZIndex = 5 }, view)
 local typeBar = mk("TextBox", {
 	Visible = false, Text = "", PlaceholderText = "Type here, press Enter to send", ClearTextOnFocus = false, TextColor3 = TXT, BackgroundColor3 = BAR, BorderSizePixel = 0,
-	TextSize = 15, Font = Enum.Font.Gotham, Position = UDim2.new(0, 8, 1, -40), Size = UDim2.new(1, -16, 0, 32), ZIndex = 10,
+	TextSize = 15, Font = Enum.Font.Gotham, Position = UDim2.new(0, 8, 1, -40), Size = UDim2.new(1, -16, 0, 32), ZIndex = 45,
 }, root)
+
+local scrim = mk("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Visible = false, ZIndex = 39 }, root)
+local menu = mk("Frame", { Position = UDim2.new(1, -232, 0, BAR_H + 4), Size = UDim2.fromOffset(224, 7 * 42 + 8), BackgroundColor3 = PANEL, BorderSizePixel = 0, Visible = false, ZIndex = 40 }, root)
+mk("UICorner", { CornerRadius = UDim.new(0, 14) }, menu)
+mk("UIStroke", { Color = Color3.fromRGB(80, 84, 88), Thickness = 1 }, menu)
+local function menuRow(i, name, glyph, text)
+	local b = mk("TextButton", { Text = "", AutoButtonColor = false, BackgroundColor3 = ICO, BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.fromOffset(4, 4 + (i - 1) * 42), Size = UDim2.new(1, -8, 0, 42), ZIndex = 41 }, menu)
+	mk("UICorner", { CornerRadius = UDim.new(0, 10) }, b)
+	local h = mk("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(6, 0), Size = UDim2.fromOffset(36, 42), ZIndex = 42 }, b)
+	local g = mk("TextButton", { Text = glyph, TextColor3 = ICO, TextSize = 14, Font = Enum.Font.GothamBold, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), AutoButtonColor = false, ZIndex = 42, Active = false }, h)
+	icon(name, g, 20, 43)
+	mk("TextLabel", { Text = text, TextColor3 = ICO, TextSize = 15, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, Position = UDim2.fromOffset(48, 0), Size = UDim2.new(1, -52, 1, 0), ZIndex = 42 }, b)
+	press(b)
+	return b
+end
+local bNew2 = menuRow(1, "plus", "+", "New tab")
+local bBack = menuRow(2, "back", "<", "Back")
+local bFwd = menuRow(3, "forward", ">", "Forward")
+local bReload = menuRow(4, "reload", "R", "Reload")
+local bHist = menuRow(5, "history", "H", "History")
+local bKb = menuRow(6, "keyboard", "K", "Keyboard")
+local bClose = menuRow(7, "close", "X", "Close browser")
+
+local function listPanel(title)
+	local p = mk("Frame", { Position = UDim2.fromOffset(0, BAR_H), Size = UDim2.new(1, 0, 1, -BAR_H), BackgroundColor3 = Color3.fromRGB(32, 33, 36), BorderSizePixel = 0, Visible = false, ZIndex = 35, Active = true }, root)
+	mk("TextLabel", { Text = title, TextColor3 = ICO, TextSize = 18, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, Position = UDim2.fromOffset(16, 8), Size = UDim2.new(1, -120, 0, 30), ZIndex = 36 }, p)
+	local sf = mk("ScrollingFrame", { Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 1, -44), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 36 }, p)
+	mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Center }, sf)
+	mk("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 12) }, sf)
+	return p, sf
+end
+local tabPanel, tabList = listPanel("Tabs")
+local histPanel, histList = listPanel("History")
+local bClear = mk("TextButton", { Text = "Clear all", TextColor3 = ACC, TextSize = 14, Font = Enum.Font.GothamBold, BackgroundTransparency = 1, Position = UDim2.new(1, -104, 0, 8), Size = UDim2.fromOffset(96, 30), ZIndex = 37 }, histPanel)
+
+local function hideAll()
+	menu.Visible, scrim.Visible, tabPanel.Visible, histPanel.Visible = false, false, false, false
+end
 
 local queue, typeBuf, pendMove = {}, "", nil
 local function flushText()
@@ -232,7 +346,7 @@ local function openSession()
 	end
 	opening = true
 	local vw, vh = streamSize()
-	local res = call({ Url = SERVER .. "/api/open", Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = HttpService:JSONEncode({ uid = lp.UserId, vw = vw, vh = vh }) }, 5)
+	local res = call({ Url = SERVER .. "/api/open", Method = "POST", Headers = { ["Content-Type"] = "application/json" }, Body = HttpService:JSONEncode({ uid = lp.UserId, vw = vw, vh = vh, pk = PK }) }, 5)
 	opening = false
 	if not res then
 		setStatus("Cannot reach server. Retrying...")
@@ -314,30 +428,106 @@ for w = 1, POLLERS do
 	end)
 end
 
-local function renderTabs(m)
-	for _, c in ipairs(tabsBar:GetChildren()) do
+local function card(parent, order, h, bg)
+	local c = mk("Frame", { LayoutOrder = order, Size = UDim2.new(1, -20, 0, h), BackgroundColor3 = bg or Color3.fromRGB(48, 49, 52), BorderSizePixel = 0, ZIndex = 37 }, parent)
+	mk("UICorner", { CornerRadius = UDim.new(0, 12) }, c)
+	return c
+end
+local function label(parent, text, y, size, col, font)
+	return mk("TextLabel", { Text = text, TextColor3 = col or ICO, TextSize = size, Font = font or Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, BackgroundTransparency = 1, Position = UDim2.fromOffset(52, y), Size = UDim2.new(1, -104, 0, size + 4), ZIndex = 38 }, parent)
+end
+local function clearKids(f)
+	for _, c in ipairs(f:GetChildren()) do
 		if c:IsA("Frame") then
 			c:Destroy()
 		end
 	end
+end
+local function tabIcon(parent, name, glyph)
+	local h = mk("TextButton", { Text = glyph, TextColor3 = ICO, TextSize = 14, Font = Enum.Font.GothamBold, BackgroundTransparency = 1, Position = UDim2.fromOffset(10, 14), Size = UDim2.fromOffset(28, 28), AutoButtonColor = false, ZIndex = 38, Active = false }, parent)
+	icon(name, h, 22, 39)
+end
+
+local function renderTabs(m)
+	clearKids(tabList)
 	if not m or not m.tabs then
 		return
 	end
+	tabCount.Text = tostring(#m.tabs)
 	for i, t in ipairs(m.tabs) do
 		local on = t.id == m.act
-		local chip = mk("Frame", { LayoutOrder = i, Size = UDim2.fromOffset(150, 22), BackgroundColor3 = on and BTN or BAR, BorderSizePixel = 0 }, tabsBar)
-		local label = (t.t ~= "" and t.t) or t.u:gsub("^https?://", "")
-		local b = mk("TextButton", { Size = UDim2.new(1, -22, 1, 0), BackgroundTransparency = 1, Text = label, TextColor3 = TXT, TextSize = 12, Font = Enum.Font.Gotham, TextTruncate = Enum.TextTruncate.AtEnd, TextXAlignment = Enum.TextXAlignment.Left }, chip)
-		mk("UIPadding", { PaddingLeft = UDim.new(0, 6) }, b)
-		local x = mk("TextButton", { Position = UDim2.new(1, -20, 0, 0), Size = UDim2.fromOffset(20, 22), BackgroundTransparency = 1, Text = "x", TextColor3 = TXT, TextSize = 12, Font = Enum.Font.GothamBold }, chip)
+		local c = card(tabList, i, 56, on and Color3.fromRGB(52, 66, 94) or nil)
+		if on then
+			mk("UIStroke", { Color = ACC, Thickness = 1.5 }, c)
+		end
+		tabIcon(c, "globe", "G")
+		label(c, (t.t ~= "" and t.t) or hostOf(t.u), 8, 15, ICO, Enum.Font.GothamBold)
+		label(c, hostOf(t.u), 30, 12, Color3.fromRGB(154, 160, 166))
+		local b = mk("TextButton", { Text = "", BackgroundTransparency = 1, Size = UDim2.new(1, -48, 1, 0), ZIndex = 39 }, c)
+		local x = mk("TextButton", { Text = "x", TextColor3 = ICO, TextSize = 16, Font = Enum.Font.GothamBold, BackgroundTransparency = 1, Position = UDim2.new(1, -44, 0, 8), Size = UDim2.fromOffset(40, 40), ZIndex = 39 }, c)
+		icon("close", x, 18, 40)
 		b.MouseButton1Click:Connect(function()
 			push({ t = "tab", a = "switch", id = t.id })
+			hideAll()
 		end)
 		x.MouseButton1Click:Connect(function()
 			push({ t = "tab", a = "close", id = t.id })
 		end)
 	end
 end
+
+local function renderHist(list)
+	clearKids(histList)
+	local n = #list
+	for k = n, 1, -1 do
+		local e = list[k]
+		if type(e) == "table" and type(e.u) == "string" then
+			local c = card(histList, n - k + 1, 52)
+			tabIcon(c, "globe", "G")
+			label(c, (e.t and e.t ~= "" and e.t) or hostOf(e.u), 7, 14, ICO, Enum.Font.GothamBold)
+			label(c, e.u:gsub("^https?://", ""), 28, 12, Color3.fromRGB(154, 160, 166))
+			local b = mk("TextButton", { Text = "", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 39 }, c)
+			b.MouseButton1Click:Connect(function()
+				push({ t = "nav", u = e.u })
+				hideAll()
+			end)
+		end
+	end
+end
+local function loadHist()
+	task.spawn(function()
+		if not S.sid then
+			return
+		end
+		local res = call({ Url = S.fb .. "/lb/" .. S.sid .. "/hist.json", Method = "GET" }, 2)
+		local d = res and res.Body and jdec(res.Body)
+		renderHist(type(d) == "table" and d or {})
+	end)
+end
+
+task.spawn(function()
+	for _, n in ipairs({ "home", "plus", "tabs", "dots", "tune", "back", "forward", "reload", "close", "keyboard", "history", "globe", "trash" }) do
+		task.spawn(function()
+			local p = HID .. "/ui_" .. ICONV .. "_" .. n .. ".png"
+			local ok0, have = pcall(isfile, p)
+			if not (ok0 and have) then
+				local res = call({ Url = SERVER .. "/ui/" .. n .. ".b64?" .. ICONV, Method = "GET" }, 4)
+				if not (res and res.StatusCode == 200 and res.Body and #res.Body > 60) then
+					return
+				end
+				local bytes = b64dec(res.Body)
+				if #bytes < 60 or not pcall(writefile, p, bytes) then
+					return
+				end
+			end
+			local ok, a = pcall(gca, p)
+			if ok and a then
+				iconAsset[n] = a
+				applyIcon(n)
+			end
+		end)
+	end
+end)
 
 local metaEtag, lastMetaTs, shownTabs = nil, 0, ""
 task.spawn(function()
@@ -369,8 +559,9 @@ task.spawn(function()
 							shownTabs = key
 							renderTabs(m)
 							for _, t in ipairs(m.tabs) do
-								if t.id == m.act and not urlBox:IsFocused() then
-									urlBox.Text = t.u
+								if t.id == m.act then
+									curUrl = t.u
+									showUrl()
 								end
 							end
 						end
@@ -553,6 +744,7 @@ end
 
 urlBox.Focused:Connect(function()
 	setKb(false)
+	urlBox.Text = curUrl
 end)
 urlBox.FocusLost:Connect(function(enter)
 	if enter then
@@ -561,20 +753,56 @@ urlBox.FocusLost:Connect(function(enter)
 			push({ t = "nav", u = u })
 		end
 	end
+	task.defer(showUrl)
+end)
+bHome.MouseButton1Click:Connect(function()
+	hideAll()
+	push({ t = "nav", u = HOME_URL })
+end)
+bTabs.MouseButton1Click:Connect(function()
+	local on = not tabPanel.Visible
+	hideAll()
+	tabPanel.Visible = on
+	if on then
+		renderTabs(S.meta)
+	end
+end)
+bMenu.MouseButton1Click:Connect(function()
+	local on = not menu.Visible
+	hideAll()
+	menu.Visible, scrim.Visible = on, on
+end)
+scrim.MouseButton1Click:Connect(hideAll)
+bHist.MouseButton1Click:Connect(function()
+	hideAll()
+	histPanel.Visible = true
+	loadHist()
+end)
+bClear.MouseButton1Click:Connect(function()
+	push({ t = "hc" })
+	clearKids(histList)
+end)
+bNew2.MouseButton1Click:Connect(function()
+	hideAll()
+	push({ t = "tab", a = "new" })
 end)
 bBack.MouseButton1Click:Connect(function()
+	hideAll()
 	push({ t = "nav", u = "back" })
 end)
 bFwd.MouseButton1Click:Connect(function()
+	hideAll()
 	push({ t = "nav", u = "fwd" })
 end)
 bReload.MouseButton1Click:Connect(function()
+	hideAll()
 	push({ t = "nav", u = "reload" })
 end)
 bNew.MouseButton1Click:Connect(function()
 	push({ t = "tab", a = "new" })
 end)
 bKb.MouseButton1Click:Connect(function()
+	hideAll()
 	typeBar.Visible = not typeBar.Visible
 	if typeBar.Visible then
 		setKb(false)

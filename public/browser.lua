@@ -893,7 +893,10 @@ conns[#conns + 1] = view.InputChanged:Connect(function(input)
 		if x then
 			addWheel(x, y, 0, -input.Position.Z * 120)
 		end
-	elseif t == Enum.UserInputType.Touch and touch and touch.input == input then
+	end
+end)
+conns[#conns + 1] = UIS.InputChanged:Connect(function(input)
+	if touch and touch.input == input then
 		local p = ptr(input)
 		if not touch.moved and (math.abs(p.X - touch.sx) + math.abs(p.Y - touch.sy)) > 10 then
 			touch.moved = true
@@ -917,7 +920,10 @@ conns[#conns + 1] = view.InputEnded:Connect(function(input)
 		if x then
 			push({ t = "m", a = "up", x = x, y = y })
 		end
-	elseif t == Enum.UserInputType.Touch and touch and touch.input == input then
+	end
+end)
+conns[#conns + 1] = UIS.InputEnded:Connect(function(input)
+	if touch and touch.input == input then
 		if not touch.moved then
 			local x, y = norm(Vector2.new(touch.sx, touch.sy))
 			if x then

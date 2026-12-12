@@ -617,6 +617,88 @@ if getgenv then
 	getgenv().LuaBrowserStop = cleanup
 end
 
+-- realtime audio: bridge -> Firebase (au) -> ogg chunks -> Sound queue
+local SoundService = game:GetService("SoundService")
+local AUDIO_ON = U.audio ~= false
+local VOL = U.volume or 1
+local aq = {}
+local function aEnqueue(n, b64)
+	local bytes = b64dec(b64)
+	if #bytes < 100 then
+		return
+	end
+	local path = HID .. "/a" .. n .. ".ogg"
+	if not pcall(writefile, path, bytes) then
+		return
+	end
+	local ok, a = pcall(gca, path)
+	if not (ok and a) then
+		return
+	end
+	local snd = mk("Sound", { SoundId = a, Volume = VOL }, gui)
+	aq[#aq + 1] = { s = snd, p = path }
+	while #aq > 4 do
+		local o = table.remove(aq, 1)
+		o.s:Destroy()
+		if delfile then
+			pcall(delfile, o.p)
+		end
+	end
+end
+task.spawn(function()
+	local etag, last, cur = nil, -1, nil
+	while alive and AUDIO_ON do
+		if not S.sid then
+			task.wait(0.25)
+		else
+			if cur ~= S.sid then
+				cur, last, etag = S.sid, -1, nil
+			end
+			local h = { ["X-Firebase-ETag"] = "true" }
+			if etag then
+				h["if-none-match"] = etag
+			end
+			local ok, res = pcall(req, { Url = S.fb .. "/lb/" .. S.sid .. "/au.json", Method = "GET", Headers = h })
+			if ok and res and res.StatusCode == 200 and res.Body and #res.Body > 8 then
+				etag = headerOf(res, "etag") or etag
+				local d = jdec(res.Body)
+				if type(d) == "table" and type(d.d) == "string" and type(d.n) == "number" and d.n > last then
+					last = d.n
+					aEnqueue(d.n, d.d)
+				end
+				task.wait(0.12)
+			else
+				task.wait(0.25)
+			end
+		end
+	end
+end)
+task.spawn(function()
+	while alive and AUDIO_ON do
+		local it = table.remove(aq, 1)
+		if not it then
+			task.wait(0.05)
+		else
+			local s = it.s
+			local t0 = os.clock()
+			while alive and not s.IsLoaded and os.clock() - t0 < 1.5 do
+				task.wait()
+			end
+			if alive and s.IsLoaded then
+				s:Play()
+				local stop = os.clock() + (s.TimeLength > 0 and s.TimeLength or 1) - 0.04
+				while alive and os.clock() < stop and s.IsPlaying do
+					task.wait()
+				end
+			end
+			s:Destroy()
+			if delfile then
+				pcall(delfile, it.p)
+			end
+		end
+	end
+end)
+
 local rsz = 0
 view:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
 	rsz = rsz + 1

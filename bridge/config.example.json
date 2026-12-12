@@ -3,5 +3,7 @@
   "bridgeKey": "PASTE_BRIDGE_KEY_HERE",
   "browserlessWs": "",
   "chromePath": "",
-  "quality": 50
+  "quality": 50,
+  "audio": true,
+  "ffmpegPath": ""
 }

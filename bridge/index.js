@@ -2,6 +2,7 @@
 const fs = require('fs');
 const path = require('path');
 const puppeteer = require('puppeteer-core');
+const audio = require('./audio');
 
 const dir = process.pkg ? path.dirname(process.execPath) : __dirname;
 let file = {};
@@ -18,7 +19,10 @@ const cfg = {
   idleStop: +(file.idleStopMs || 20000),
   idleClose: +(file.idleCloseMs || 75000),
   maxTabs: 4,
+  audio: file.audio !== false && env.LB_AUDIO !== '0',
+  ffmpeg: env.FFMPEG_PATH || file.ffmpegPath || '',
 };
+const AOPT = { disabled: !cfg.audio, ffmpeg: audio.findFfmpeg(dir, cfg.ffmpeg), warned: false };
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 if (!cfg.key || cfg.key.indexOf('PASTE') === 0) {
@@ -208,6 +212,9 @@ class Sess {
     page.on('popup', (p) => {
       p.close().catch(() => {});
     });
+    try {
+      await audio.attach(page, (d, fid) => this.audioIn(tab, d, fid), AOPT);
+    } catch (e) {}
     const prev = this.tabs.get(this.act);
     this.act = id;
     if (prev) await this.freeze(prev);
@@ -260,6 +267,31 @@ class Sess {
       }
     } finally {
       this.up = false;
+    }
+  }
+  audioIn(tab, d, fid) {
+    if (this.dead || this.paused || this.act !== tab.id) return;
+    const now = Date.now();
+    if (this.afid && this.afid !== fid && now - this.aat < 2500) return;
+    this.afid = fid;
+    this.aat = now;
+    this.an = (this.an || 0) + 1;
+    this.aq = this.aq || [];
+    this.aq.push({ n: this.an, d });
+    if (this.aq.length > 4) this.aq.shift();
+    if (!this.au) this.aPump();
+  }
+  async aPump() {
+    this.au = true;
+    try {
+      while (this.aq && this.aq.length && !this.dead) {
+        const x = this.aq.shift();
+        try {
+          await fbPut('lb/' + this.sid + '/au', x);
+        } catch (e) {}
+      }
+    } finally {
+      this.au = false;
     }
   }
   async pause() {
@@ -502,23 +534,73 @@ async function main() {
   DB = String(hello.db).replace(/\/+$/, '');
   HOME = hello.home || HOME;
   log('connected to', cfg.server, '| db', DB);
-  let ack = [];
+  setInterval(() => fbPut('lbbridge', { last: Date.now() }).catch(() => {}), 5000).unref();
+  fbPut('lbbridge', { last: Date.now() }).catch(() => {});
+  streamCmds();
+}
+
+// Commands come straight from Firebase over SSE: no Vercel invocations while idle.
+const seenCmd = new Set();
+function takeCmd(id, c) {
+  if (!c || typeof c !== 'object' || seenCmd.has(id)) return;
+  seenCmd.add(id);
+  if (seenCmd.size > 500) seenCmd.delete(seenCmd.values().next().value);
+  fbDel('lbq/' + id).catch(() => {});
+  if (Date.now() - (c.t || 0) > 60000) return;
+  dispatch(c);
+}
+function onQ(m) {
+  const p = String(m.path || '/');
+  if (p === '/') {
+    if (m.data && typeof m.data === 'object') for (const id of Object.keys(m.data)) takeCmd(id, m.data[id]);
+  } else {
+    const a = p.split('/');
+    if (a.length === 2) takeCmd(a[1], m.data);
+  }
+}
+async function streamCmds() {
   let backoff = 500;
   for (;;) {
+    const ac = new AbortController();
+    let wd;
+    const arm = () => {
+      clearTimeout(wd);
+      wd = setTimeout(() => ac.abort(), 70000);
+    };
     try {
-      const r = await api('op=cmds&wait=15' + (ack.length ? '&ack=' + ack.join(',') : ''), { timeout: 30000 });
-      ack = [];
+      arm();
+      const r = await fetch(DB + '/lbq.json', { headers: { Accept: 'text/event-stream' }, signal: ac.signal });
+      if (!r.ok || !r.body) throw new Error('sse ' + r.status);
       backoff = 500;
-      for (const c of r.cmds || []) {
-        ack.push(c.id);
-        dispatch(c);
+      log('command stream up');
+      const dec = new TextDecoder();
+      let buf = '';
+      for await (const ch of r.body) {
+        arm();
+        buf += dec.decode(ch, { stream: true });
+        let k;
+        while ((k = buf.indexOf('\n\n')) >= 0) {
+          const blk = buf.slice(0, k);
+          buf = buf.slice(k + 2);
+          let name = '';
+          let data = '';
+          for (const ln of blk.split('\n')) {
+            if (ln.startsWith('event:')) name = ln.slice(6).trim();
+            else if (ln.startsWith('data:')) data += ln.slice(5).trim();
+          }
+          if (name === 'put' || name === 'patch') {
+            try {
+              onQ(JSON.parse(data));
+            } catch (e) {}
+          }
+        }
       }
     } catch (e) {
-      log('poll error:', e.message);
-      if (/rejected/.test(e.message)) process.exit(3);
-      await sleep(backoff);
-      backoff = Math.min(8000, backoff * 2);
+      log('stream:', e.message);
     }
+    clearTimeout(wd);
+    await sleep(backoff);
+    backoff = Math.min(8000, backoff * 2);
   }
 }
 main();

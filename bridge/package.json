@@ -1,0 +1,21 @@
+{
+  "name": "lua-browser-bridge",
+  "version": "1.0.0",
+  "private": true,
+  "main": "index.js",
+  "bin": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "build": "pkg . --targets node20-win-x64 --output dist/lua-browser-bridge.exe"
+  },
+  "dependencies": {
+    "puppeteer-core": "^24.0.0"
+  },
+  "devDependencies": {
+    "@yao-pkg/pkg": "^6.0.0"
+  },
+  "pkg": {
+    "scripts": ["index.js"],
+    "targets": ["node20-win-x64"]
+  }
+}

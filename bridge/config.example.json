@@ -1,0 +1,7 @@
+{
+  "server": "https://lua-browser.vercel.app",
+  "bridgeKey": "PASTE_BRIDGE_KEY_HERE",
+  "browserlessWs": "",
+  "chromePath": "",
+  "quality": 50
+}

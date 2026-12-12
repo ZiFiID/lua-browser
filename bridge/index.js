@@ -1,0 +1,524 @@
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const puppeteer = require('puppeteer-core');
+
+const dir = process.pkg ? path.dirname(process.execPath) : __dirname;
+let file = {};
+try {
+  file = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
+} catch (e) {}
+const env = process.env;
+const cfg = {
+  server: String(env.LB_SERVER || file.server || 'https://lua-browser.vercel.app').replace(/\/+$/, ''),
+  key: env.BRIDGE_KEY || file.bridgeKey || '',
+  ws: env.BROWSERLESS_WS || file.browserlessWs || '',
+  chrome: env.CHROME_PATH || file.chromePath || '',
+  quality: Math.min(90, Math.max(20, +(env.LB_QUALITY || file.quality || 50))),
+  idleStop: +(file.idleStopMs || 20000),
+  idleClose: +(file.idleCloseMs || 75000),
+  maxTabs: 4,
+};
+const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+if (!cfg.key || cfg.key.indexOf('PASTE') === 0) {
+  console.error('bridgeKey missing: create config.json next to the exe (see config.example.json)');
+  process.exit(2);
+}
+
+const BLOCKED_HOST = /^(localhost|.*\.localhost|.*\.local|.*\.internal|.*\.lan|.*\.home\.arpa)$/i;
+function privV4(h) {
+  const m = h.match(/^(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (!m) return false;
+  const a = +m[1];
+  const b = +m[2];
+  return a === 0 || a === 10 || a === 127 || (a === 169 && b === 254) || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127) || a >= 224;
+}
+function privV6(h) {
+  h = h.replace(/^\[|\]$/g, '').toLowerCase();
+  return h.indexOf(':') >= 0 && (h === '::1' || h === '::' || /^f[cd]/.test(h) || /^fe[89ab]/.test(h) || h.startsWith('::ffff:'));
+}
+function okUrl(u) {
+  if (/^(about:blank|data:|blob:)/.test(u)) return true;
+  let p;
+  try {
+    p = new URL(u);
+  } catch (e) {
+    return false;
+  }
+  if (p.protocol !== 'http:' && p.protocol !== 'https:') return false;
+  const h = p.hostname;
+  return !!h && !BLOCKED_HOST.test(h) && !privV4(h) && !privV6(h);
+}
+
+async function api(qs, opts) {
+  opts = opts || {};
+  const r = await fetch(cfg.server + '/api/bridge?' + qs, {
+    method: opts.method || 'GET',
+    headers: { 'x-bridge-key': cfg.key },
+    signal: AbortSignal.timeout(opts.timeout || 30000),
+  });
+  if (r.status === 401) throw new Error('bridge key rejected');
+  if (!r.ok) throw new Error('http ' + r.status);
+  return r.json();
+}
+
+let DB = '';
+let HOME = 'https://www.google.com/';
+async function fbPut(p, body) {
+  const r = await fetch(DB + '/' + p + '.json?print=silent', {
+    method: 'PUT',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(8000),
+  });
+  if (!r.ok) throw new Error('fb ' + r.status);
+}
+async function fbDel(p) {
+  await fetch(DB + '/' + p + '.json', { method: 'DELETE', signal: AbortSignal.timeout(8000) });
+}
+
+const sessions = new Map();
+let browser = null;
+let launching = null;
+
+function findChrome() {
+  if (cfg.chrome) return cfg.chrome;
+  const c = [
+    'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+    'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ];
+  return c.find((p) => fs.existsSync(p));
+}
+
+async function getBrowser() {
+  if (browser && browser.connected) return browser;
+  if (launching) return launching;
+  launching = (async () => {
+    let b;
+    if (cfg.ws) {
+      b = await puppeteer.connect({ browserWSEndpoint: cfg.ws, defaultViewport: null });
+    } else {
+      const exe = findChrome();
+      if (!exe) throw new Error('no Chrome/Edge found: set browserlessWs or chromePath in config.json');
+      b = await puppeteer.launch({
+        executablePath: exe,
+        headless: true,
+        defaultViewport: null,
+        args: ['--no-sandbox', '--disable-dev-shm-usage', '--mute-audio', '--disable-background-networking', '--no-first-run'],
+      });
+    }
+    b.on('disconnected', () => {
+      if (browser === b) {
+        browser = null;
+        for (const s of sessions.values()) s.dead = true;
+        sessions.clear();
+        log('browser disconnected');
+      }
+    });
+    browser = b;
+    log('browser ready', cfg.ws ? '(browserless)' : '(local)');
+    return b;
+  })().finally(() => {
+    launching = null;
+  });
+  return launching;
+}
+
+const MODS = { Control: 1, Shift: 1, Alt: 1, Meta: 1 };
+const INIT_JS = "document.addEventListener('click',function(e){var a=e.target&&e.target.closest&&e.target.closest('a[target]');if(a&&a.target!=='_self')a.target='_self';},true);window.open=function(u){if(u)location.href=u;return null;};";
+
+class Sess {
+  constructor(sid, vw, vh) {
+    this.sid = sid;
+    this.vw = vw;
+    this.vh = vh;
+    this.tabs = new Map();
+    this.act = 0;
+    this.nextId = 1;
+    this.last = Date.now();
+    this.n = 0;
+    this.up = false;
+    this.pend = null;
+    this.paused = false;
+    this.q = Promise.resolve();
+    this.metaDirty = true;
+    this.metaAt = 0;
+    this.dead = false;
+    this.ctx = null;
+  }
+  enqueue(fn) {
+    this.q = this.q.then(fn).catch((e) => log('q', e && e.message));
+  }
+  async init() {
+    const b = await getBrowser();
+    try {
+      this.ctx = await b.createBrowserContext();
+    } catch (e) {
+      this.ctx = null;
+    }
+    try {
+      const bs = await b.target().createCDPSession();
+      await bs.send('Browser.setDownloadBehavior', { behavior: 'deny', browserContextId: this.ctx ? this.ctx.id : undefined });
+      await bs.detach();
+    } catch (e) {}
+    await this.newTab(HOME);
+  }
+  async guard(tab) {
+    try {
+      await tab.cdp.send('Fetch.enable', { patterns: [{ resourceType: 'Document', requestStage: 'Request' }] });
+      tab.cdp.on('Fetch.requestPaused', async (ev) => {
+        try {
+          if (okUrl(ev.request.url)) await tab.cdp.send('Fetch.continueRequest', { requestId: ev.requestId });
+          else await tab.cdp.send('Fetch.failRequest', { requestId: ev.requestId, errorReason: 'BlockedByClient' });
+        } catch (e) {}
+      });
+    } catch (e) {}
+  }
+  async newTab(url) {
+    if (this.tabs.size >= cfg.maxTabs) return;
+    const b = await getBrowser();
+    const page = this.ctx ? await this.ctx.newPage() : await b.newPage();
+    const id = this.nextId++;
+    await page.setViewport({ width: this.vw, height: this.vh, deviceScaleFactor: 1 });
+    try {
+      await page.evaluateOnNewDocument(INIT_JS);
+    } catch (e) {}
+    const cdp = await page.createCDPSession();
+    const tab = { id, page, cdp, title: '', url: 'about:blank', live: false, bound: false };
+    this.tabs.set(id, tab);
+    await this.guard(tab);
+    page.on('framenavigated', (f) => {
+      if (f === page.mainFrame()) {
+        tab.url = f.url();
+        this.metaDirty = true;
+      }
+    });
+    page.on('domcontentloaded', async () => {
+      try {
+        tab.title = await page.title();
+        this.metaDirty = true;
+      } catch (e) {}
+    });
+    page.on('popup', (p) => {
+      p.close().catch(() => {});
+    });
+    const prev = this.tabs.get(this.act);
+    this.act = id;
+    if (prev) await this.freeze(prev);
+    await this.startCast(tab);
+    this.metaDirty = true;
+    page.goto(url || HOME, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+  }
+  async freeze(t) {
+    try {
+      await t.cdp.send('Page.stopScreencast');
+    } catch (e) {}
+    try {
+      await t.cdp.send('Page.setWebLifecycleState', { state: 'frozen' });
+    } catch (e) {}
+    t.live = false;
+  }
+  async startCast(t) {
+    if (t.live) return;
+    try {
+      await t.cdp.send('Page.setWebLifecycleState', { state: 'active' });
+    } catch (e) {}
+    if (!t.bound) {
+      t.bound = true;
+      t.cdp.on('Page.screencastFrame', (ev) => {
+        t.cdp.send('Page.screencastFrameAck', { sessionId: ev.sessionId }).catch(() => {});
+        if (this.act === t.id && !this.dead && !this.paused) this.offer(ev.data);
+      });
+    }
+    await t.cdp.send('Page.startScreencast', { format: 'jpeg', quality: cfg.quality, maxWidth: this.vw, maxHeight: this.vh, everyNthFrame: 1 });
+    t.live = true;
+  }
+  offer(b64) {
+    this.pend = b64;
+    if (!this.up) this.pump();
+  }
+  async pump() {
+    this.up = true;
+    try {
+      while (this.pend && !this.dead) {
+        const d = this.pend;
+        this.pend = null;
+        this.n++;
+        try {
+          await fbPut('lb/' + this.sid + '/f', { n: this.n, d });
+          this.fails = 0;
+        } catch (e) {
+          this.fails = (this.fails || 0) + 1;
+          await sleep(Math.min(2000, 100 * Math.pow(2, this.fails)));
+        }
+      }
+    } finally {
+      this.up = false;
+    }
+  }
+  async pause() {
+    if (this.paused) return;
+    this.paused = true;
+    const t = this.tabs.get(this.act);
+    if (t) {
+      try {
+        await t.cdp.send('Page.stopScreencast');
+      } catch (e) {}
+      t.live = false;
+    }
+  }
+  async resume() {
+    if (!this.paused) return;
+    this.paused = false;
+    const t = this.tabs.get(this.act);
+    if (t) await this.startCast(t);
+  }
+  async kick() {
+    this.last = Date.now();
+    await this.resume();
+    const t = this.tabs.get(this.act);
+    if (t) {
+      try {
+        this.offer(await t.page.screenshot({ type: 'jpeg', quality: cfg.quality, encoding: 'base64' }));
+      } catch (e) {}
+    }
+    this.metaDirty = true;
+  }
+  async switchTo(id) {
+    const t = this.tabs.get(id);
+    if (!t || id === this.act) return;
+    const prev = this.tabs.get(this.act);
+    this.act = id;
+    if (prev) await this.freeze(prev);
+    await this.startCast(t);
+    this.metaDirty = true;
+  }
+  async closeTab(id) {
+    const t = this.tabs.get(id);
+    if (!t) return;
+    this.tabs.delete(id);
+    try {
+      await t.page.close();
+    } catch (e) {}
+    if (this.act === id) {
+      const ids = [...this.tabs.keys()];
+      if (ids.length) {
+        this.act = 0;
+        await this.switchTo(ids[ids.length - 1]);
+        this.act = ids[ids.length - 1];
+      } else {
+        this.act = 0;
+        await this.newTab(HOME);
+      }
+    }
+    this.metaDirty = true;
+  }
+  async handle(e) {
+    if (this.paused) await this.resume();
+    const t = this.tabs.get(this.act);
+    switch (e.t) {
+      case 'hb':
+        return;
+      case 'm': {
+        if (!t) return;
+        const x = Math.round(e.x * (this.vw - 1));
+        const y = Math.round(e.y * (this.vh - 1));
+        const m = t.page.mouse;
+        if (e.a === 'move') await m.move(x, y);
+        else if (e.a === 'down') {
+          await m.move(x, y);
+          await m.down();
+        } else if (e.a === 'up') {
+          await m.move(x, y);
+          await m.up();
+        } else if (e.a === 'click') await m.click(x, y);
+        else if (e.a === 'dbl') await m.click(x, y, { count: 2 });
+        else if (e.a === 'right') await m.click(x, y, { button: 'right' });
+        return;
+      }
+      case 'w': {
+        if (!t) return;
+        await t.page.mouse.move(Math.round(e.x * (this.vw - 1)), Math.round(e.y * (this.vh - 1)));
+        await t.page.mouse.wheel({ deltaX: e.dx, deltaY: e.dy });
+        return;
+      }
+      case 'k': {
+        if (!t) return;
+        const kb = t.page.keyboard;
+        const parts = e.k === '+' ? ['+'] : e.k.split('+').filter(Boolean);
+        const key = parts[parts.length - 1] === ' ' ? 'Space' : parts[parts.length - 1];
+        const mods = parts.slice(0, -1).filter((m) => MODS[m]);
+        for (const m of mods) await kb.down(m);
+        try {
+          if (e.a === 'down') await kb.down(key);
+          else if (e.a === 'up') await kb.up(key);
+          else await kb.press(key);
+        } finally {
+          for (const m of mods.reverse()) await kb.up(m).catch(() => {});
+        }
+        return;
+      }
+      case 's':
+        if (t) await t.page.keyboard.type(e.s);
+        return;
+      case 'nav': {
+        if (!t) return;
+        if (e.u === 'back') t.page.goBack({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+        else if (e.u === 'fwd') t.page.goForward({ waitUntil: 'domcontentloaded', timeout: 15000 }).catch(() => {});
+        else if (e.u === 'reload') t.page.reload({ waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+        else if (e.u === 'stop') t.cdp.send('Page.stopLoading').catch(() => {});
+        else t.page.goto(e.u, { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(() => {});
+        return;
+      }
+      case 'tab':
+        if (e.a === 'new') await this.newTab(e.u || HOME);
+        else if (e.a === 'close') await this.closeTab(e.id || this.act);
+        else if (e.a === 'switch') await this.switchTo(e.id);
+        return;
+      case 'vp': {
+        if (Math.abs(e.w - this.vw) < 8 && Math.abs(e.h - this.vh) < 8) return;
+        this.vw = e.w;
+        this.vh = e.h;
+        for (const x of this.tabs.values()) await x.page.setViewport({ width: e.w, height: e.h, deviceScaleFactor: 1 }).catch(() => {});
+        if (t) {
+          try {
+            await t.cdp.send('Page.stopScreencast');
+          } catch (er) {}
+          t.live = false;
+          await this.startCast(t);
+        }
+        this.metaDirty = true;
+        return;
+      }
+    }
+  }
+  async flushMeta(force) {
+    const now = Date.now();
+    if (!force && (!this.metaDirty || now - this.metaAt < 400)) return;
+    this.metaDirty = false;
+    this.metaAt = now;
+    const tabs = [...this.tabs.values()].map((t) => ({ id: t.id, t: String(t.title || '').slice(0, 60), u: String(t.url || '').slice(0, 200) }));
+    await fbPut('lb/' + this.sid + '/meta', { st: 'live', act: this.act, tabs, vw: this.vw, vh: this.vh, ts: now }).catch(() => {});
+  }
+  async close() {
+    if (this.dead) return;
+    this.dead = true;
+    sessions.delete(this.sid);
+    for (const t of this.tabs.values()) await t.page.close().catch(() => {});
+    if (this.ctx) await this.ctx.close().catch(() => {});
+    await fbDel('lb/' + this.sid).catch(() => {});
+    await api('op=end&sid=' + this.sid, { method: 'POST', timeout: 10000 }).catch(() => {});
+    log('closed', this.sid.slice(0, 6));
+  }
+}
+
+function dispatch(c) {
+  if (!/^[A-Za-z0-9_-]{10,40}$/.test(c.sid || '')) return;
+  let s = sessions.get(c.sid);
+  if (c.c === 'open') {
+    if (s) {
+      s.enqueue(() => s.kick());
+      return;
+    }
+    const vw = Math.min(3840, Math.max(320, +c.vw || 1280));
+    const vh = Math.min(2160, Math.max(240, +c.vh || 720));
+    s = new Sess(c.sid, vw, vh);
+    sessions.set(c.sid, s);
+    log('open', c.sid.slice(0, 6), vw + 'x' + vh);
+    s.enqueue(async () => {
+      try {
+        await s.init();
+        await s.flushMeta(true);
+      } catch (e) {
+        log('init failed:', e.message);
+        sessions.delete(c.sid);
+        s.dead = true;
+        await fbPut('lb/' + c.sid + '/meta', { st: 'error', err: String(e.message).slice(0, 120) }).catch(() => {});
+        await api('op=end&sid=' + c.sid, { method: 'POST', timeout: 10000 }).catch(() => {});
+      }
+    });
+  } else if (c.c === 'ev' && s) {
+    s.last = Date.now();
+    s.enqueue(async () => {
+      for (const e of c.e || []) {
+        try {
+          await s.handle(e);
+        } catch (err) {
+          log('ev', e.t, err.message);
+        }
+      }
+    });
+  }
+}
+
+setInterval(() => {
+  const now = Date.now();
+  for (const s of [...sessions.values()]) {
+    if (s.dead) continue;
+    const idle = now - s.last;
+    if (idle > cfg.idleClose) s.close();
+    else {
+      if (idle > cfg.idleStop) s.enqueue(() => s.pause());
+      s.enqueue(() => s.flushMeta(false));
+    }
+  }
+}, 1000).unref();
+
+process.on('uncaughtException', (e) => log('uncaught', e && e.message));
+process.on('unhandledRejection', (e) => log('unhandled', e && e.message));
+
+async function shutdown() {
+  log('shutting down');
+  await Promise.all([...sessions.values()].map((s) => s.close().catch(() => {})));
+  try {
+    if (browser) await (cfg.ws ? browser.disconnect() : browser.close());
+  } catch (e) {}
+  process.exit(0);
+}
+process.on('SIGINT', shutdown);
+process.on('SIGTERM', shutdown);
+
+async function main() {
+  let hello;
+  for (let i = 0; ; i++) {
+    try {
+      hello = await api('op=hello');
+      break;
+    } catch (e) {
+      if (/rejected/.test(e.message)) {
+        console.error('bridge key rejected by server');
+        process.exit(3);
+      }
+      log('hello failed:', e.message);
+      await sleep(Math.min(8000, 500 * Math.pow(2, i)));
+    }
+  }
+  DB = String(hello.db).replace(/\/+$/, '');
+  HOME = hello.home || HOME;
+  log('connected to', cfg.server, '| db', DB);
+  let ack = [];
+  let backoff = 500;
+  for (;;) {
+    try {
+      const r = await api('op=cmds&wait=15' + (ack.length ? '&ack=' + ack.join(',') : ''), { timeout: 30000 });
+      ack = [];
+      backoff = 500;
+      for (const c of r.cmds || []) {
+        ack.push(c.id);
+        dispatch(c);
+      }
+    } catch (e) {
+      log('poll error:', e.message);
+      if (/rejected/.test(e.message)) process.exit(3);
+      await sleep(backoff);
+      backoff = Math.min(8000, backoff * 2);
+    }
+  }
+}
+main();

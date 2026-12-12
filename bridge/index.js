@@ -240,12 +240,17 @@ class Sess {
     return (o.t || []).filter((u) => /^https?:/.test(u) && okUrl(u));
   }
   async save() {
-    if (!this.pk || !this.ctx) return;
-    const r = await this.cdpCookies('Storage.getCookies').catch(() => null);
+    if (!this.pk || !this.ctx) {
+      log('save skipped', this.sid.slice(0, 6), 'pk', !!this.pk, 'ctx', !!this.ctx);
+      return;
+    }
+    const r = await this.cdpCookies('Storage.getCookies').catch((e) => log('save cookies:', e.message));
     if (!r) return;
     const act = this.tabs.get(this.act);
     const tabs = [...this.tabs.values()].filter((t) => t !== act).concat(act ? [act] : []).map((t) => t.url).filter((u) => /^https?:/.test(u));
-    await fbPut('lbu/' + this.pk, { ts: Date.now(), d: enc({ c: r.cookies || [], h: this.hist.slice(-80), t: tabs }) }).catch(() => {});
+    await fbPut('lbu/' + this.pk, { ts: Date.now(), d: enc({ c: r.cookies || [], h: this.hist.slice(-80), t: tabs }) })
+      .then(() => log('saved', this.sid.slice(0, 6), 'cookies', (r.cookies || []).length))
+      .catch((e) => log('save put:', e.message));
   }
   addHist(u) {
     if (!/^https?:/.test(u)) return;
@@ -603,7 +608,7 @@ function dispatch(c) {
     s = new Sess(c.sid, vw, vh);
     s.pk = /^[A-Za-z0-9_-]{16,40}$/.test(c.p || '') ? c.p : null;
     sessions.set(c.sid, s);
-    log('open', c.sid.slice(0, 6), vw + 'x' + vh);
+    log('open', c.sid.slice(0, 6), vw + 'x' + vh, s.pk ? 'profile' : 'guest');
     s.enqueue(async () => {
       try {
         await s.init();
@@ -685,7 +690,16 @@ async function main() {
   log('connected to', cfg.server, '| db', DB);
   setInterval(() => fbPut('lbbridge', { last: Date.now() }).catch(() => {}), 5000).unref();
   fbPut('lbbridge', { last: Date.now() }).catch(() => {});
+  await dropStale().catch((e) => log('stale:', e.message));
   streamCmds();
+}
+async function dropStale() {
+  const idx = (await fbGet('lbidx')) || {};
+  for (const [sid, t] of Object.entries(idx)) {
+    if (Date.now() - t < 60000 || sessions.has(sid)) continue;
+    await api('op=end&sid=' + sid, { method: 'POST', timeout: 10000 });
+    log('removed stale session', sid.slice(0, 6));
+  }
 }
 
 // Commands come straight from Firebase over SSE: no Vercel invocations while idle.

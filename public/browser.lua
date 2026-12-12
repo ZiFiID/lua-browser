@@ -427,24 +427,81 @@ local function openSession()
 	return true
 end
 
-local slot = 0
-local function showFrame(b64)
-	local bytes = b64dec(b64)
-	if #bytes < 100 then
-		return
+local gotFrame, slot = false, 0
+local showFrame
+do
+	local RunService = game:GetService("RunService")
+	local ContentProvider = game:GetService("ContentProvider")
+	local layers = {}
+	for i = 1, 3 do
+		layers[i] = mk("ImageLabel", { Size = UDim2.fromScale(1, 1), BackgroundTransparency = 1, BorderSizePixel = 0, ScaleType = Enum.ScaleType.Stretch, Image = "", ZIndex = 1 }, view)
 	end
-	slot = slot + 1
-	local path = HID .. "/f" .. slot .. ".jpg"
-	if not pcall(writefile, path, bytes) then
-		return
-	end
-	local ok, a = pcall(gca, path)
-	if ok and a then
-		view.Image = a
+	local front, prev = 1, 2
+	local pending, loading, misses, trusted = nil, false, 0, true
+
+	local function present(b64)
+		local bytes = b64dec(b64)
+		if #bytes < 100 then
+			return
+		end
+		slot = slot + 1
+		local path = HID .. "/f" .. slot .. ".jpg"
+		if not pcall(writefile, path, bytes) then
+			return
+		end
+		local ok, a = pcall(gca, path)
+		if not (ok and a) then
+			return
+		end
+		local back = 6 - front - prev
+		local l = layers[back]
+		l.ZIndex = 1
+		l.Image = a
+		task.spawn(pcall, ContentProvider.PreloadAsync, ContentProvider, { l })
+		local t0 = os.clock()
+		if trusted then
+			while alive and not l.IsLoaded and os.clock() - t0 < 0.5 do
+				RunService.RenderStepped:Wait()
+			end
+			if not l.IsLoaded then
+				misses = misses + 1
+				if misses >= 4 then
+					trusted = false
+				end
+				return
+			end
+			misses = 0
+			RunService.RenderStepped:Wait()
+		else
+			RunService.RenderStepped:Wait()
+			RunService.RenderStepped:Wait()
+			RunService.RenderStepped:Wait()
+		end
+		layers[front].ZIndex = 2
+		layers[prev].ZIndex = 1
+		l.ZIndex = 3
+		prev, front = front, back
+		gotFrame = true
 		setStatus("")
+		if slot > 8 and delfile then
+			pcall(delfile, HID .. "/f" .. (slot - 8) .. ".jpg")
+		end
 	end
-	if slot > 6 and delfile then
-		pcall(delfile, HID .. "/f" .. (slot - 6) .. ".jpg")
+
+	showFrame = function(b64)
+		pending = b64
+		if loading then
+			return
+		end
+		loading = true
+		task.spawn(function()
+			while alive and pending do
+				local nextFrame = pending
+				pending = nil
+				pcall(present, nextFrame)
+			end
+			loading = false
+		end)
 	end
 end
 
@@ -707,7 +764,7 @@ task.spawn(function()
 						end
 					end
 				end
-			elseif S.openedAt and os.clock() - S.openedAt > 25 and view.Image == "" then
+			elseif S.openedAt and os.clock() - S.openedAt > 25 and not gotFrame then
 				S.sid, S.token, metaEtag = nil, nil, nil
 			end
 			task.wait(0.4)

@@ -1,28 +1,38 @@
 'use strict';
-// Profile isolation test: two users (pk A/B), cookie + history persistence across a closed session.
-const SERVER = process.env.LB_SERVER || 'https://lua-browser.vercel.app';
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const post = async (p, b, h) => { const r = await fetch(SERVER + p, { method: 'POST', headers: Object.assign({ 'content-type': 'application/json' }, h || {}), body: JSON.stringify(b) }); return { s: r.status, j: await r.json().catch(() => null) }; };
-const rnd = () => Array.from({ length: 24 }, () => 'abcdef0123456789'[Math.floor(Math.random() * 16)]).join('');
-async function open(uid, pk) { const r = await post('/api/open', { uid, vw: 800, vh: 450, pk }); if (!r.j || !r.j.ok) throw new Error('open ' + r.s); return r.j; }
-async function ev(o, e) { return post('/api/input', { e }, { 'x-t': o.token }); }
-async function meta(o) { return (await fetch(o.fb + '/lb/' + o.sid + '/meta.json')).json(); }
-async function hist(o) { return (await fetch(o.fb + '/lb/' + o.sid + '/hist.json')).json(); }
-(async () => {
-  const uid = 4000000 + Math.floor(Math.random() * 99999);
-  const pkA = rnd(), pkB = rnd();
-  const A = await open(uid, pkA);
-  console.log('A open', A.sid.slice(0, 6));
-  await sleep(4000);
-  await ev(A, [{ t: 'nav', u: 'https://httpbin.org/cookies/set?userA=secretA' }]);
-  await sleep(9000);
-  const h = await hist(A);
-  console.log(h && h.length ? 'PASS history recorded ' + h.length : 'FAIL history', JSON.stringify((h || []).map((x) => x.u)));
-  console.log('waiting for periodic save + idle close (~85s)...');
-  await sleep(85000);
-  const A2 = await open(uid, pkA);
-  await sleep(7000);
-  const ma = await meta(A2);
-  console.log('A again tabs', JSON.stringify((ma && ma.tabs || []).map((t) => t.u)), 'hist', ((await hist(A2)) || []).length);
-})().catch((e) => { console.log('ERR', e.message); process.exit(1); });
+const T = require('./test-lib');
+const tabs = async (o) => JSON.stringify((((await T.meta(o)) || {}).tabs || []).map((t) => t.u));
 
+(async () => {
+  const before = await T.profileKeys({ fb: T.FB });
+  const uid = 4100000 + Math.floor(Math.random() * 99999);
+  const pkA = T.rnd();
+  const A = await T.open(uid, pkA);
+  await T.send(A, { t: 'nav', u: 'https://httpbin.org/cookies/set?userA=secretA' });
+  await T.keep([A], 10000);
+  console.log('waiting for idle close');
+  await T.sleep(90000);
+  T.check('session A closed after idle', (await T.meta(A)) === null);
+  const saved = await T.freshProfiles(A, before);
+  T.check('profile saved on close', saved.length === 1, saved.length);
+  const A2 = await T.open(uid, pkA);
+  const B = await T.open(uid + 1, T.rnd());
+  const C = await T.open(uid, T.rnd(), 'lb-test-wrong-pk');
+  await T.keep([A2, B, C], 70000);
+  const a = await tabs(A2);
+  const b = await tabs(B);
+  const c = await tabs(C);
+  T.check('A restored tab httpbin', a.includes('httpbin.org'), a);
+  T.check('A restored history', (await T.hist(A2)).some((x) => x.u.includes('httpbin.org')));
+  T.check('B has no httpbin tab', !b.includes('httpbin'), b);
+  T.check('wrong pk same uid gets no httpbin tab', !c.includes('httpbin'), c);
+  T.check('wrong pk same uid gets no history', !(await T.hist(C)).some((x) => x.u.includes('httpbin')));
+  const now = await T.freshProfiles(A, before);
+  const mine = saved[0] && now.find((p) => p.k === saved[0].k);
+  T.check('cookie still in A profile after restore and resave', !!mine && mine.raw !== saved[0].raw && mine.data.c.some((x) => x.name === 'userA' && x.value === 'secretA'));
+  const others = now.filter((p) => !saved[0] || p.k !== saved[0].k);
+  T.check('other profiles exist and lack userA cookie', others.length >= 2 && others.every((p) => !(p.data.c || []).some((x) => x.name === 'userA')), others.length);
+  T.done();
+})().catch((e) => {
+  console.log('ERR', e.message);
+  process.exit(1);
+});

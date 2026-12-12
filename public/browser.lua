@@ -122,9 +122,16 @@ local function b64dec(s)
 	return table.concat(out)
 end
 
-local function ensureDirs()
 local PK
-do
+local aq = {}
+local function ensureDirs()
+	for _, p in ipairs({ DIR, HID }) do
+		local ok, ex = pcall(isfolder, p)
+		if not (ok and ex) then
+			pcall(makefolder, p)
+		end
+	end
+	pcall(writefile, HID .. "/.nomedia", "")
 	local p = DIR .. "/.pk"
 	local ok, ex = pcall(isfile, p)
 	if ok and ex then
@@ -141,15 +148,26 @@ do
 		pcall(writefile, p, PK)
 	end
 end
-	for _, p in ipairs({ DIR, HID }) do
-		local ok, ex = pcall(isfolder, p)
-		if not (ok and ex) then
-			pcall(makefolder, p)
+ensureDirs()
+
+local CFG = { audio = U.audio ~= false, volume = tonumber(U.volume) or 1 }
+do
+	local ok, c = pcall(readfile, DIR .. "/.cfg")
+	if ok and type(c) == "string" then
+		local d = jdec(c)
+		if type(d) == "table" then
+			if type(d.audio) == "boolean" and U.audio == nil then
+				CFG.audio = d.audio
+			end
+			if tonumber(d.volume) and U.volume == nil then
+				CFG.volume = math.clamp(tonumber(d.volume), 0, 2)
+			end
 		end
 	end
-	pcall(writefile, HID .. "/.nomedia", "")
 end
-ensureDirs()
+local function saveCfg()
+	pcall(writefile, DIR .. "/.cfg", HttpService:JSONEncode(CFG))
+end
 
 local function mk(class, props, parent)
 	local o = Instance.new(class)
@@ -232,13 +250,21 @@ local bHome = circBtn("home", "H", nil, 6, 40)
 local pill = mk("Frame", { Position = UDim2.fromOffset(52, 7), Size = UDim2.new(1, -52 - 140, 0, 40), BackgroundColor3 = PILL, BorderSizePixel = 0, ZIndex = 22 }, bar)
 mk("UICorner", { CornerRadius = UDim.new(1, 0) }, pill)
 local tuneHolder = mk("Frame", { Position = UDim2.fromOffset(6, 6), Size = UDim2.fromOffset(28, 28), BackgroundTransparency = 1, ZIndex = 23 }, pill)
-local tuneL = icon("tune", tuneHolder, 18)
+local MUTED = Color3.fromRGB(154, 160, 166)
+local lockL = icon("lock", tuneHolder, 16)
+lockL.ImageColor3 = MUTED
+local srchL = icon("search", tuneHolder, 16)
+srchL.ImageColor3 = MUTED
+srchL.Visible = false
 local urlBox = mk("TextBox", {
 	Text = "", PlaceholderText = "Search or type URL", ClearTextOnFocus = false, TextColor3 = ICO, PlaceholderColor3 = Color3.fromRGB(154, 160, 166),
 	TextSize = 15, Font = Enum.Font.Gotham, TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, BorderSizePixel = 0,
 	Position = UDim2.fromOffset(40, 0), Size = UDim2.new(1, -52, 1, 0), TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 23,
 }, pill)
 local function showUrl()
+	local secure = curUrl:sub(1, 8) == "https://"
+	lockL.Visible = secure
+	srchL.Visible = not secure
 	if not urlBox:IsFocused() then
 		urlBox.Text = hostOf(curUrl)
 	end
@@ -256,11 +282,22 @@ local typeBar = mk("TextBox", {
 }, root)
 
 local scrim = mk("TextButton", { Text = "", AutoButtonColor = false, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), Visible = false, ZIndex = 39 }, root)
-local menu = mk("Frame", { Position = UDim2.new(1, -232, 0, BAR_H + 4), Size = UDim2.fromOffset(224, 7 * 42 + 8), BackgroundColor3 = PANEL, BorderSizePixel = 0, Visible = false, ZIndex = 40 }, root)
-mk("UICorner", { CornerRadius = UDim.new(0, 14) }, menu)
+local MENU_W = 236
+local menu = mk("Frame", { Position = UDim2.new(1, -MENU_W - 8, 0, BAR_H + 4), Size = UDim2.fromOffset(MENU_W, 62 + 6 * 42 + 8), BackgroundColor3 = PANEL, BorderSizePixel = 0, Visible = false, ZIndex = 40 }, root)
+mk("UICorner", { CornerRadius = UDim.new(0, 16) }, menu)
 mk("UIStroke", { Color = Color3.fromRGB(80, 84, 88), Thickness = 1 }, menu)
+local function menuIcon(i, name, glyph)
+	local w = (MENU_W - 16) / 3
+	local b = mk("TextButton", { Text = "", AutoButtonColor = false, BackgroundColor3 = ICO, BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.fromOffset(8 + (i - 1) * w, 6), Size = UDim2.fromOffset(w, 44), ZIndex = 41 }, menu)
+	mk("UICorner", { CornerRadius = UDim.new(0, 12) }, b)
+	local g = mk("TextButton", { Text = glyph, TextColor3 = ICO, TextSize = 16, Font = Enum.Font.GothamBold, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), AutoButtonColor = false, ZIndex = 42, Active = false }, b)
+	icon(name, g, 22, 43)
+	press(b)
+	return b
+end
+mk("Frame", { Position = UDim2.fromOffset(12, 56), Size = UDim2.new(1, -24, 0, 1), BackgroundColor3 = PILL, BorderSizePixel = 0, ZIndex = 41 }, menu)
 local function menuRow(i, name, glyph, text)
-	local b = mk("TextButton", { Text = "", AutoButtonColor = false, BackgroundColor3 = ICO, BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.fromOffset(4, 4 + (i - 1) * 42), Size = UDim2.new(1, -8, 0, 42), ZIndex = 41 }, menu)
+	local b = mk("TextButton", { Text = "", AutoButtonColor = false, BackgroundColor3 = ICO, BackgroundTransparency = 1, BorderSizePixel = 0, Position = UDim2.fromOffset(4, 62 + (i - 1) * 42), Size = UDim2.new(1, -8, 0, 42), ZIndex = 41 }, menu)
 	mk("UICorner", { CornerRadius = UDim.new(0, 10) }, b)
 	local h = mk("Frame", { BackgroundTransparency = 1, Position = UDim2.fromOffset(6, 0), Size = UDim2.fromOffset(36, 42), ZIndex = 42 }, b)
 	local g = mk("TextButton", { Text = glyph, TextColor3 = ICO, TextSize = 14, Font = Enum.Font.GothamBold, BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), AutoButtonColor = false, ZIndex = 42, Active = false }, h)
@@ -269,17 +306,24 @@ local function menuRow(i, name, glyph, text)
 	press(b)
 	return b
 end
+local bBack = menuIcon(1, "back", "<")
+local bFwd = menuIcon(2, "forward", ">")
+local bReload = menuIcon(3, "reload", "R")
 local bNew2 = menuRow(1, "plus", "+", "New tab")
-local bBack = menuRow(2, "back", "<", "Back")
-local bFwd = menuRow(3, "forward", ">", "Forward")
-local bReload = menuRow(4, "reload", "R", "Reload")
-local bHist = menuRow(5, "history", "H", "History")
-local bKb = menuRow(6, "keyboard", "K", "Keyboard")
-local bClose = menuRow(7, "close", "X", "Close browser")
+local bTabs2 = menuRow(2, "tabs", "T", "Tabs")
+local bHist = menuRow(3, "history", "H", "History")
+local bSet = menuRow(4, "settings", "S", "Settings")
+local bKb = menuRow(5, "keyboard", "K", "Keyboard")
+local bClose = menuRow(6, "close", "X", "Close browser")
 
 local function listPanel(title)
 	local p = mk("Frame", { Position = UDim2.fromOffset(0, BAR_H), Size = UDim2.new(1, 0, 1, -BAR_H), BackgroundColor3 = Color3.fromRGB(32, 33, 36), BorderSizePixel = 0, Visible = false, ZIndex = 35, Active = true }, root)
 	mk("TextLabel", { Text = title, TextColor3 = ICO, TextSize = 18, Font = Enum.Font.GothamBold, TextXAlignment = Enum.TextXAlignment.Left, BackgroundTransparency = 1, Position = UDim2.fromOffset(16, 8), Size = UDim2.new(1, -120, 0, 30), ZIndex = 36 }, p)
+	local x = mk("TextButton", { Text = "x", TextColor3 = ICO, TextSize = 16, Font = Enum.Font.GothamBold, AutoButtonColor = false, BackgroundTransparency = 1, Position = UDim2.new(1, -46, 0, 3), Size = UDim2.fromOffset(40, 40), ZIndex = 37 }, p)
+	icon("close", x, 18, 38)
+	x.MouseButton1Click:Connect(function()
+		p.Visible = false
+	end)
 	local sf = mk("ScrollingFrame", { Position = UDim2.fromOffset(0, 44), Size = UDim2.new(1, 0, 1, -44), BackgroundTransparency = 1, BorderSizePixel = 0, ScrollBarThickness = 4, CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y, ZIndex = 36 }, p)
 	mk("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder, HorizontalAlignment = Enum.HorizontalAlignment.Center }, sf)
 	mk("UIPadding", { PaddingTop = UDim.new(0, 2), PaddingBottom = UDim.new(0, 12) }, sf)
@@ -287,13 +331,15 @@ local function listPanel(title)
 end
 local tabPanel, tabList = listPanel("Tabs")
 local histPanel, histList = listPanel("History")
-local bClear = mk("TextButton", { Text = "Clear all", TextColor3 = ACC, TextSize = 14, Font = Enum.Font.GothamBold, BackgroundTransparency = 1, Position = UDim2.new(1, -104, 0, 8), Size = UDim2.fromOffset(96, 30), ZIndex = 37 }, histPanel)
+local setPanel, setList = listPanel("Settings")
+local bClear = mk("TextButton", { Text = "Clear all", TextColor3 = ACC, TextSize = 14, Font = Enum.Font.GothamBold, BackgroundTransparency = 1, Position = UDim2.new(1, -150, 0, 8), Size = UDim2.fromOffset(96, 30), ZIndex = 37 }, histPanel)
 
 local function hideAll()
 	menu.Visible, scrim.Visible, tabPanel.Visible, histPanel.Visible = false, false, false, false
+	setPanel.Visible = false
 end
 
-local queue, typeBuf, pendMove = {}, "", nil
+local queue, typeBuf, pendMove, pendWheel = {}, "", nil, nil
 local function flushText()
 	if #typeBuf > 0 then
 		queue[#queue + 1] = { t = "s", s = typeBuf }
@@ -306,9 +352,23 @@ local function push(e)
 		queue[#queue + 1] = pendMove
 		pendMove = nil
 	end
+	if pendWheel then
+		queue[#queue + 1] = pendWheel
+		pendWheel = nil
+	end
 	queue[#queue + 1] = e
 	if #queue > 240 then
 		table.remove(queue, 1)
+	end
+end
+
+local function addWheel(x, y, dx, dy)
+	if pendWheel then
+		pendWheel.x, pendWheel.y = x, y
+		pendWheel.dx = math.clamp(pendWheel.dx + dx, -3000, 3000)
+		pendWheel.dy = math.clamp(pendWheel.dy + dy, -3000, 3000)
+	else
+		pendWheel = { t = "w", x = x, y = y, dx = math.clamp(dx, -3000, 3000), dy = math.clamp(dy, -3000, 3000) }
 	end
 end
 
@@ -448,6 +508,76 @@ local function tabIcon(parent, name, glyph)
 	icon(name, h, 22, 39)
 end
 
+local TweenService = game:GetService("TweenService")
+local function switch(parent, on, cb)
+	local state = on
+	local b = mk("TextButton", { Text = "", AutoButtonColor = false, BackgroundColor3 = state and ACC or PILL, BorderSizePixel = 0, Position = UDim2.new(1, -62, 0.5, -13), Size = UDim2.fromOffset(46, 26), ZIndex = 39 }, parent)
+	mk("UICorner", { CornerRadius = UDim.new(1, 0) }, b)
+	local k = mk("Frame", { BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, Size = UDim2.fromOffset(20, 20), Position = state and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3), ZIndex = 40 }, b)
+	mk("UICorner", { CornerRadius = UDim.new(1, 0) }, k)
+	b.MouseButton1Click:Connect(function()
+		state = not state
+		local info = TweenInfo.new(0.14, Enum.EasingStyle.Quad)
+		TweenService:Create(k, info, { Position = state and UDim2.fromOffset(23, 3) or UDim2.fromOffset(3, 3) }):Play()
+		TweenService:Create(b, info, { BackgroundColor3 = state and ACC or PILL }):Play()
+		cb(state)
+	end)
+end
+local function stepBtn(parent, text, x, cb)
+	local b = mk("TextButton", { Text = text, TextColor3 = ICO, TextSize = 20, Font = Enum.Font.GothamBold, AutoButtonColor = false, BackgroundColor3 = PILL, BorderSizePixel = 0, Position = UDim2.new(1, x, 0.5, -16), Size = UDim2.fromOffset(32, 32), ZIndex = 39 }, parent)
+	mk("UICorner", { CornerRadius = UDim.new(1, 0) }, b)
+	b.MouseButton1Click:Connect(cb)
+end
+do
+	local c1 = card(setList, 1, 60)
+	tabIcon(c1, "volume", "V")
+	label(c1, "Sound", 10, 15, ICO, Enum.Font.GothamBold)
+	label(c1, "Play audio from the page", 32, 12, MUTED)
+	switch(c1, CFG.audio, function(on)
+		CFG.audio = on
+		saveCfg()
+		if not on then
+			while #aq > 0 do
+				local o = table.remove(aq, 1)
+				o.s:Destroy()
+				if delfile then
+					pcall(delfile, o.p)
+				end
+			end
+		end
+	end)
+	local c2 = card(setList, 2, 60)
+	tabIcon(c2, "tune", "T")
+	label(c2, "Volume", 10, 15, ICO, Enum.Font.GothamBold)
+	label(c2, "Sound level", 32, 12, MUTED)
+	local vt = mk("TextLabel", { Text = "", TextColor3 = ICO, TextSize = 14, Font = Enum.Font.GothamBold, BackgroundTransparency = 1, Position = UDim2.new(1, -100, 0.5, -10), Size = UDim2.fromOffset(52, 20), ZIndex = 39 }, c2)
+	local function setVol(v)
+		CFG.volume = math.clamp(math.floor(v * 10 + 0.5) / 10, 0, 2)
+		vt.Text = math.floor(CFG.volume * 100 + 0.5) .. "%"
+		saveCfg()
+	end
+	vt.Text = math.floor(CFG.volume * 100 + 0.5) .. "%"
+	stepBtn(c2, "-", -136, function()
+		setVol(CFG.volume - 0.1)
+	end)
+	stepBtn(c2, "+", -46, function()
+		setVol(CFG.volume + 0.1)
+	end)
+	local c3 = card(setList, 3, 60)
+	tabIcon(c3, "trash", "D")
+	label(c3, "Clear history", 10, 15, ICO, Enum.Font.GothamBold)
+	label(c3, "Remove the saved browsing history", 32, 12, MUTED)
+	local hit = mk("TextButton", { Text = "", BackgroundTransparency = 1, Size = UDim2.fromScale(1, 1), ZIndex = 40 }, c3)
+	hit.MouseButton1Click:Connect(function()
+		push({ t = "hc" })
+		clearKids(histList)
+	end)
+	local c4 = card(setList, 4, 60)
+	tabIcon(c4, "lock", "P")
+	label(c4, "Private profile", 10, 15, ICO, Enum.Font.GothamBold)
+	label(c4, "Saved encrypted, only for you", 32, 12, MUTED)
+end
+
 local function renderTabs(m)
 	clearKids(tabList)
 	if not m or not m.tabs then
@@ -506,7 +636,7 @@ local function loadHist()
 end
 
 task.spawn(function()
-	for _, n in ipairs({ "home", "plus", "tabs", "dots", "tune", "back", "forward", "reload", "close", "keyboard", "history", "globe", "trash" }) do
+	for _, n in ipairs({ "home", "plus", "tabs", "dots", "tune", "back", "forward", "reload", "close", "keyboard", "history", "globe", "trash", "settings", "volume", "mute", "lock", "search" }) do
 		task.spawn(function()
 			local p = HID .. "/ui_" .. ICONV .. "_" .. n .. ".png"
 			local ok0, have = pcall(isfile, p)
@@ -552,8 +682,18 @@ task.spawn(function()
 				if type(m) == "table" then
 					S.meta = m
 					if m.st == "error" then
-						setStatus("Browser error: " .. tostring(m.err))
+						local why = tostring(m.err)
+						if why == "blocked" then
+							setStatus("Too many actions. Try again in a few minutes.")
+						elseif why == "full" then
+							setStatus("Server is full, try again soon")
+						else
+							setStatus("Browser error: " .. why)
+						end
 					elseif m.tabs then
+						if m.blk and m.blk > (m.ts or 0) then
+							setStatus("Paused: too many actions")
+						end
 						local key = HttpService:JSONEncode(m.tabs) .. tostring(m.act)
 						if key ~= shownTabs then
 							shownTabs = key
@@ -579,6 +719,10 @@ task.spawn(function()
 	local lastMove = 0
 	while alive do
 		task.wait(0.06)
+		if pendWheel then
+			queue[#queue + 1] = pendWheel
+			pendWheel = nil
+		end
 		if pendMove and os.clock() - lastMove > 0.05 then
 			queue[#queue + 1] = pendMove
 			pendMove = nil
@@ -690,7 +834,7 @@ conns[#conns + 1] = view.InputChanged:Connect(function(input)
 	elseif t == Enum.UserInputType.MouseWheel then
 		local x, y = norm(UIS:GetMouseLocation())
 		if x then
-			push({ t = "w", x = x, y = y, dx = 0, dy = -input.Position.Z * 120 })
+			addWheel(x, y, 0, -input.Position.Z * 120)
 		end
 	elseif t == Enum.UserInputType.Touch and touch and touch.input == input then
 		local p = ptr(input)
@@ -702,7 +846,7 @@ conns[#conns + 1] = view.InputChanged:Connect(function(input)
 			local x, y = norm(p)
 			local k = S.vh / math.max(as.Y, 1)
 			if x then
-				push({ t = "w", x = x, y = y, dx = (touch.lx - p.X) * k, dy = (touch.ly - p.Y) * k })
+				addWheel(x, y, (touch.lx - p.X) * k, (touch.ly - p.Y) * k)
 			end
 		end
 		touch.lx, touch.ly = p.X, p.Y
@@ -743,6 +887,7 @@ local function normUrl(s)
 end
 
 urlBox.Focused:Connect(function()
+	lockL.Visible, srchL.Visible = false, true
 	setKb(false)
 	urlBox.Text = curUrl
 end)
@@ -777,6 +922,15 @@ bHist.MouseButton1Click:Connect(function()
 	hideAll()
 	histPanel.Visible = true
 	loadHist()
+end)
+bTabs2.MouseButton1Click:Connect(function()
+	hideAll()
+	tabPanel.Visible = true
+	renderTabs(S.meta)
+end)
+bSet.MouseButton1Click:Connect(function()
+	hideAll()
+	setPanel.Visible = true
 end)
 bClear.MouseButton1Click:Connect(function()
 	push({ t = "hc" })
@@ -847,9 +1001,6 @@ end
 
 -- realtime audio: bridge -> Firebase (au) -> ogg chunks -> Sound queue
 local SoundService = game:GetService("SoundService")
-local AUDIO_ON = U.audio ~= false
-local VOL = U.volume or 1
-local aq = {}
 local function aEnqueue(n, b64)
 	local bytes = b64dec(b64)
 	if #bytes < 100 then
@@ -863,7 +1014,7 @@ local function aEnqueue(n, b64)
 	if not (ok and a) then
 		return
 	end
-	local snd = mk("Sound", { SoundId = a, Volume = VOL }, gui)
+	local snd = mk("Sound", { SoundId = a, Volume = CFG.volume }, gui)
 	aq[#aq + 1] = { s = snd, p = path }
 	while #aq > 4 do
 		local o = table.remove(aq, 1)
@@ -875,8 +1026,8 @@ local function aEnqueue(n, b64)
 end
 task.spawn(function()
 	local etag, last, cur = nil, -1, nil
-	while alive and AUDIO_ON do
-		if not S.sid then
+	while alive do
+		if not S.sid or not CFG.audio then
 			task.wait(0.25)
 		else
 			if cur ~= S.sid then
@@ -902,7 +1053,7 @@ task.spawn(function()
 	end
 end)
 task.spawn(function()
-	while alive and AUDIO_ON do
+	while alive do
 		local it = table.remove(aq, 1)
 		if not it then
 			task.wait(0.05)
@@ -912,7 +1063,7 @@ task.spawn(function()
 			while alive and not s.IsLoaded and os.clock() - t0 < 1.5 do
 				task.wait()
 			end
-			if alive and s.IsLoaded then
+			if alive and CFG.audio and s.IsLoaded then
 				s:Play()
 				local stop = os.clock() + (s.TimeLength > 0 and s.TimeLength or 1) - 0.04
 				while alive and os.clock() < stop and s.IsPlaying do

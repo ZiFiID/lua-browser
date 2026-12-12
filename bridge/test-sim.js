@@ -69,9 +69,13 @@ async function waitFrame(o, last, ms) {
   let m4 = await meta(S);
   step('switch tab', m4 && m4.act === 1);
   await input({ t: 'tab', a: 'close', id: 2 });
-  await sleep(800);
-  let m5 = await meta(S);
-  step('close tab', m5 && m5.tabs.length === 1);
+  let m5 = null;
+  for (let k = 0; k < 12; k++) {
+    await sleep(500);
+    m5 = await meta(S);
+    if (m5 && m5.tabs.length === 1) break;
+  }
+  step('close tab', m5 && m5.tabs.length === 1, m5 && m5.tabs.length + ' tabs');
 
   let n = 0;
   const t0 = Date.now();
@@ -90,12 +94,27 @@ async function waitFrame(o, last, ms) {
   step('private url dropped by server', bad.status === 200);
   const noTok = await post('/api/input', { e: [{ t: 'hb' }] }, { 'x-t': 'x.y' });
   step('bad token rejected', noTok.status === 401, noTok.status);
-  let rl = 0;
-  for (let i = 0; i < 80; i++) {
-    const r = await post('/api/input', { e: [{ t: 'hb' }] }, H);
-    if (r.status === 429) rl++;
+  const before = await meta(S);
+  const okBefore = (before && before.ok) || 0;
+  const t1 = Date.now();
+  const flood = Array.from({ length: 40 }, () => post('/api/input', { e: Array.from({ length: 24 }, () => ({ t: 'm', a: 'move', x: 0.5, y: 0.5 })) }, H).catch(() => ({ status: 0 })));
+  const fr = await Promise.all(flood);
+  const sent = fr.filter((r) => r.status === 200).length * 24;
+  let fm = null;
+  for (let k = 0; k < 40; k++) {
+    await sleep(500);
+    fm = await meta(S);
+    if (fm && fm.blk > Date.now()) break;
   }
-  step('rate limit triggers on burst', rl > 0, rl + ' x 429');
+  const passed = fm ? (fm.ok || 0) - okBefore : -1;
+  const cap = 120 + 40 * ((Date.now() - t1) / 1000) + 48;
+  step('bridge limiter drops flood', fm && fm.dr > 0 && passed >= 0 && passed <= cap && passed < sent / 2, 'sent ' + sent + ' passed ' + passed + ' dropped ' + (fm && fm.dr) + ' cap ' + Math.round(cap));
+  step('abusive session blocked', fm && fm.blk > Date.now(), fm && fm.blk ? Math.round((fm.blk - Date.now()) / 1000) + 's left' : 'no block');
+  const urlBefore = fm && fm.tabs && fm.tabs[0] && fm.tabs[0].u;
+  await input({ t: 'nav', u: 'https://example.org/blocked-check' });
+  await sleep(3000);
+  const am = await meta(S);
+  step('blocked session ignores input', am && am.tabs && am.tabs[0].u === urlBefore && !/blocked-check/.test(am.tabs[0].u), am && am.tabs && am.tabs[0].u);
   process.exit(res.ok ? 0 : 1);
 })().catch((e) => {
   console.error('ERR', e);

@@ -5,7 +5,9 @@ const puppeteer = require('puppeteer-core');
 const audio = require('./audio');
 const crypto = require('crypto');
 
-const dir = process.pkg ? path.dirname(process.execPath) : __dirname;
+let isSea = false;
+try { isSea = require('node:sea').isSea(); } catch (e) {}
+const dir = (isSea || process.pkg) ? path.dirname(process.execPath) : __dirname;
 let file = {};
 try {
   file = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8'));
@@ -24,6 +26,7 @@ const cfg = {
   ffmpeg: env.FFMPEG_PATH || file.ffmpegPath || '',
 };
 const AOPT = { disabled: !cfg.audio, ffmpeg: audio.findFfmpeg(dir, cfg.ffmpeg), warned: false };
+if (!AOPT.disabled && !fs.existsSync(AOPT.ffmpeg)) audio.fetchFfmpeg(dir).then((p) => { if (p) { AOPT.ffmpeg = p; console.log('[audio] ffmpeg ready'); } });
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 if (!cfg.key || cfg.key.indexOf('PASTE') === 0) {
@@ -536,7 +539,7 @@ class Sess {
     this.metaDirty = false;
     this.metaAt = now;
     const tabs = [...this.tabs.values()].map((t) => ({ id: t.id, t: String(t.title || '').slice(0, 60), u: String(t.url || '').slice(0, 200) }));
-    await fbPut('lb/' + this.sid + '/meta', { st: 'live', act: this.act, tabs, vw: this.vw, vh: this.vh, ts: now }).catch(() => {});
+    await fbPut('lb/' + this.sid + '/meta', { st: 'live', act: this.act, tabs, vw: this.vw, vh: this.vh, ts: now, blk: this.blk > now ? this.blk : 0, dr: this.drops || 0, ok: this.okc || 0 }).catch(() => {});
   }
   async close() {
     if (this.dead) return;
@@ -551,12 +554,48 @@ class Sess {
   }
 }
 
+const LIM = { rate: 40, burst: 120, dropBlock: 300, blockMs: 300000, maxBatch: 48, maxSess: 12 };
+const blocked = new Map();
+function guard(s, n) {
+  const now = Date.now();
+  if (s.blk > now) return false;
+  const have = s.tok === undefined ? LIM.burst : s.tok;
+  s.tok = Math.min(LIM.burst, have + ((now - (s.tl || now)) / 1000) * LIM.rate);
+  s.tl = now;
+  if (s.tok >= n) {
+    s.tok -= n;
+    s.okc = (s.okc || 0) + n;
+    return true;
+  }
+  if (now - (s.dw || 0) > 10000) {
+    s.dw = now;
+    s.dc = 0;
+  }
+  s.dc = (s.dc || 0) + n;
+  s.drops = (s.drops || 0) + n;
+  s.metaDirty = true;
+  if (s.dc >= LIM.dropBlock) {
+    s.blk = now + LIM.blockMs;
+    blocked.set(s.sid, s.blk);
+    log('blocked abusive session', s.sid.slice(0, 6), 'dropped', s.drops);
+    s.enqueue(() => s.pause());
+  }
+  return false;
+}
+
 function dispatch(c) {
   if (!/^[A-Za-z0-9_-]{10,40}$/.test(c.sid || '')) return;
   let s = sessions.get(c.sid);
   if (c.c === 'open') {
     if (s) {
       s.enqueue(() => s.kick());
+      return;
+    }
+    if ((blocked.get(c.sid) || 0) > Date.now() || sessions.size >= LIM.maxSess) {
+      const why = (blocked.get(c.sid) || 0) > Date.now() ? 'blocked' : 'full';
+      log('open refused', c.sid.slice(0, 6), why);
+      fbPut('lb/' + c.sid + '/meta', { st: 'error', err: why, ts: Date.now() }).catch(() => {});
+      api('op=end&sid=' + c.sid, { method: 'POST', timeout: 10000 }).catch(() => {});
       return;
     }
     const vw = Math.min(3840, Math.max(320, +c.vw || 1280));
@@ -578,9 +617,11 @@ function dispatch(c) {
       }
     });
   } else if (c.c === 'ev' && s) {
+    const evs = Array.isArray(c.e) ? c.e.slice(0, LIM.maxBatch) : [];
+    if (!evs.length || !guard(s, evs.length)) return;
     s.last = Date.now();
     s.enqueue(async () => {
-      for (const e of c.e || []) {
+      for (const e of evs) {
         try {
           await s.handle(e);
         } catch (err) {
@@ -593,6 +634,7 @@ function dispatch(c) {
 
 setInterval(() => {
   const now = Date.now();
+  for (const [k, v] of blocked) if (v < now) blocked.delete(k);
   for (const s of [...sessions.values()]) {
     if (s.dead) continue;
     const idle = now - s.last;

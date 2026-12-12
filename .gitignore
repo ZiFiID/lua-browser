@@ -6,3 +6,10 @@ bridge/node_modules
 bridge/dist
 bridge/embedded.json
 *.exe
+bridge/config.json
+config.json
+*.out
+*.err
+*.log
+bridge/ffmpeg*
+bridge/*.blob

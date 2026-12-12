@@ -88,4 +88,21 @@ async function attach(page, onChunk, opts) {
   await page.evaluateOnNewDocument(PAGE_JS);
 }
 
-module.exports = { attach, findFfmpeg };
+
+// Single-exe friendly: if no ffmpeg is found, fetch one next to the exe (Windows only, once).
+function fetchFfmpeg(dir) {
+  return new Promise((resolve) => {
+    if (process.platform !== 'win32') return resolve(null);
+    const dest = path.join(dir, 'ffmpeg.exe');
+    const tmp = path.join(process.env.TEMP || dir, 'lb-ffmpeg.zip');
+    const ps = "$ErrorActionPreference='Stop';[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;$ProgressPreference='SilentlyContinue';" +
+      "Invoke-WebRequest -UseBasicParsing 'https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip' -OutFile '" + tmp + "';" +
+      "Add-Type -AssemblyName System.IO.Compression.FileSystem;$z=[IO.Compression.ZipFile]::OpenRead('" + tmp + "');" +
+      "$e=$z.Entries|?{$_.FullName -like '*/bin/ffmpeg.exe'}|select -First 1;[IO.Compression.ZipFileExtensions]::ExtractToFile($e,'" + dest + "',$true);$z.Dispose();Remove-Item '" + tmp + "' -Force";
+    const p = spawn('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { stdio: 'ignore', windowsHide: true });
+    p.on('error', () => resolve(null));
+    p.on('close', () => resolve(fs.existsSync(dest) ? dest : null));
+  });
+}
+
+module.exports = { attach, findFfmpeg, fetchFfmpeg };
